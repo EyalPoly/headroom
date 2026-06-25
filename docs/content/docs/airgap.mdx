@@ -1,0 +1,166 @@
+---
+title: Air-Gapped Deployment
+description: Run Headroom fully offline in front of a self-hosted OpenAI-compatible gateway, with no install-time or runtime network egress.
+---
+
+Run Headroom in a fully air-gapped environment as a compression proxy in front of an OpenAI-compatible gateway you do **not** control. Claude Code talks to Headroom in Anthropic format; Headroom translates to OpenAI format and forwards to your gateway. No internet access is required at install time or at runtime.
+
+```
+Claude Code  ──Anthropic /v1/messages──▶  Headroom  ──OpenAI /v1/chat/completions──▶  your gateway
+```
+
+<Callout type="info">
+This path needs **no cooperation from the gateway owner**. Headroom does the Anthropic↔OpenAI translation itself, so your gateway only has to be a normal OpenAI-compatible endpoint (a base URL plus an API key).
+</Callout>
+
+## The one setting that matters: the translating backend
+
+By default the proxy runs in **passthrough** mode (`--backend anthropic`): it forwards requests to the upstream unchanged. Pointed at an OpenAI-only gateway, that fails — an Anthropic `/v1/messages` body is sent verbatim to an endpoint that expects OpenAI `/v1/chat/completions`.
+
+To translate, select the **any-llm** backend with the generic `openai` provider:
+
+```bash
+--backend anyllm --anyllm-provider openai --openai-api-url https://gateway.internal/v1
+```
+
+This backend converts the request (Anthropic → OpenAI) and the response (OpenAI → Anthropic), including streaming, and forwards to the URL you pass. The inbound API key from Claude Code is forwarded to the gateway as a bearer token.
+
+## Track 1 — minimal (recommended)
+
+Installs `[proxy,code,anyllm]`. **No PyTorch, no model downloads, provably zero runtime network.** You keep structural compression — JSON arrays (SmartCrusher), source-code AST compression (CodeCompressor), and stale-read pruning (ReadLifecycle). You forgo only the ML "prose" compressor, which matters little for code-heavy work.
+
+### 1. Pre-stage wheels (on a connected machine)
+
+Use prebuilt wheels — `--only-binary=:all:` guarantees no source build, which avoids needing a Rust toolchain (and the corporate-SSL failures that come with fetching one).
+
+```bash
+# Run on the same OS/CPU architecture as the air-gapped box (most reliable):
+pip download "headroom-ai[proxy,code,anyllm]" --only-binary=:all: -d ./wheelhouse
+
+# Or target Linux explicitly from another platform:
+pip download "headroom-ai[proxy,code,anyllm]" \
+  --only-binary=:all: --python-version 3.12 \
+  --platform manylinux2014_x86_64 --platform manylinux_2_17_x86_64 \
+  -d ./wheelhouse
+```
+
+<Callout type="warn">
+If no prebuilt wheel exists for your platform, you must either ask for one to be published or build it offline: pre-install the Rust toolchain, point pip/cargo at your corporate CA bundle (`PIP_CERT`, `CARGO_HTTP_CAINFO`, `SSL_CERT_FILE`), and build with maturin. Requires Python 3.11+ (the `any-llm` backend's floor).
+</Callout>
+
+### 2. (Optional) Pre-stage the tiktoken vocabulary
+
+Headroom uses tiktoken for exact token counts and **falls back to estimation** if it cannot load — so this step is optional. For exact counts offline, prime and copy the cache:
+
+```bash
+TIKTOKEN_CACHE_DIR=./tiktoken_cache python -c \
+  "import tiktoken; tiktoken.get_encoding('cl100k_base'); tiktoken.get_encoding('o200k_base')"
+```
+
+### 3. Install offline (on the air-gapped box)
+
+```bash
+# From the copied wheelhouse:
+pip install --no-index --find-links ./wheelhouse "headroom-ai[proxy,code,anyllm]"
+
+# Or from an internal mirror:
+pip install --index-url https://mirror.internal/api/pypi/pypi-remote/simple \
+  "headroom-ai[proxy,code,anyllm]"
+```
+
+### 4. Launch
+
+```bash
+HEADROOM_UPDATE_CHECK=off \
+HEADROOM_TELEMETRY=off \
+HEADROOM_DISABLE_KOMPRESS=1 \
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+TIKTOKEN_CACHE_DIR=/opt/headroom/tiktoken_cache \
+OPENAI_TARGET_API_URL=https://gateway.internal/v1 \
+headroom proxy --port 8787 \
+  --backend anyllm --anyllm-provider openai \
+  --openai-api-url https://gateway.internal/v1 \
+  --code-aware \
+  --no-telemetry
+```
+
+`--code-aware` enables AST-based compression for source files. `--disable-kompress` (via `HEADROOM_DISABLE_KOMPRESS=1`) is **required offline**: the ML text compressor's ONNX backend ships in `[proxy]` and is enabled by default, and would otherwise try to fetch its model from Hugging Face on first use.
+
+## Offline environment variables
+
+| Variable / flag | Why it matters offline |
+| --- | --- |
+| `HEADROOM_UPDATE_CHECK=off` | Disables the once-a-day PyPI version check. (Also auto-skipped under `HEADROOM_STATELESS`, in CI, in Docker, or from a git checkout.) |
+| `HEADROOM_TELEMETRY=off` / `--no-telemetry` | Telemetry is already opt-in (off by default); set explicitly to be safe. |
+| `HEADROOM_DISABLE_KOMPRESS=1` | Stops the ML text compressor from fetching its Hugging Face model. Required on the minimal track. |
+| `HF_HUB_OFFLINE=1`, `TRANSFORMERS_OFFLINE=1` | Force Hugging Face / Transformers to use local cache only — belt-and-suspenders. |
+| `TIKTOKEN_CACHE_DIR=<dir>` | Use a pre-staged tiktoken vocab for exact token counts (otherwise estimation is used). |
+| `ORT_STRATEGY=system`, `ORT_LIB_LOCATION=<dir>` | Only if you build the Rust core from source — point it at a system ONNX Runtime instead of downloading one. Prebuilt wheels bundle it, so most users never need these. |
+| `OPENAI_TARGET_API_URL=<url>` | Upstream gateway URL (equivalent to `--openai-api-url`). |
+
+## Validation ladder
+
+Test in order — each step isolates one class of failure, and the translation path is proven at step 3, before Claude Code is involved.
+
+**1. Gateway reachable, auth and format OK (no Headroom):**
+
+```bash
+curl -sS https://gateway.internal/v1/chat/completions \
+  -H "Authorization: Bearer $GATEWAY_KEY" -H "Content-Type: application/json" \
+  -d '{"model":"your-model","messages":[{"role":"user","content":"ping"}],"max_tokens":16}'
+```
+
+**2. Headroom is up:**
+
+```bash
+curl -sS http://localhost:8787/health   # status + checks
+curl -sS http://localhost:8787/stats    # counters present
+```
+
+**3. A request *through* Headroom — proves translation and savings:**
+
+```bash
+curl -sS http://localhost:8787/v1/messages \
+  -H "x-api-key: $ANTHROPIC_KEY" -H "anthropic-version: 2023-06-01" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"your-model","max_tokens":64,"messages":[{"role":"user",
+       "content":"Summarize this JSON: [{\"a\":1},{\"a\":2},{\"a\":3}]"}]}'
+curl -sS http://localhost:8787/stats   # tokens_saved should be non-zero after a compressible request
+```
+
+An Anthropic-format request must return an Anthropic-format completion. A format error here means the backend is misconfigured — recheck `--backend anyllm --anyllm-provider openai`.
+
+**4. Claude Code (only after step 3 is green):**
+
+```bash
+ANTHROPIC_BASE_URL=http://localhost:8787 ANTHROPIC_API_KEY=$ANTHROPIC_KEY claude
+```
+
+## Track 2 — full (optional ML prose compression)
+
+Add the `[ml]` extra and pre-stage two runtime assets. Only worth it if real traffic shows prose/log bloat that the structural compressors miss.
+
+1. Download with the extra: `pip download "headroom-ai[proxy,code,anyllm,ml]" --only-binary=:all: -d ./wheelhouse`.
+2. Pre-stage the Kompress model on a connected box and copy it across:
+   ```bash
+   huggingface-cli download chopratejas/kompress-v2-base --local-dir ./hf/kompress-v2-base
+   ```
+   On the air-gapped box set `HF_HOME=/opt/headroom/hf` and keep `HF_HUB_OFFLINE=1`, and do **not** pass `HEADROOM_DISABLE_KOMPRESS=1`.
+3. ONNX Runtime is already bundled in the prebuilt wheel; only when building the Rust core from source do you need `ORT_STRATEGY=system` + `ORT_LIB_LOCATION`.
+
+## What compression you get offline
+
+| Compressor | Minimal track (`[proxy,code,anyllm]`) | Needs network? |
+| --- | --- | --- |
+| SmartCrusher (JSON arrays) | ✅ | No |
+| CodeCompressor (AST) — `--code-aware` | ✅ | No |
+| ReadLifecycle (stale/superseded reads) | ✅ | No |
+| Cache optimizers | ✅ (safe, no-op against gateway-side prefix caching) | No |
+| Kompress (ML prose) | ❌ disabled (Track 2 only) | Yes (model) |
+
+## Troubleshooting
+
+- **Step 3 returns a format/parse error:** you are likely on `--backend anthropic` (passthrough). Switch to `--backend anyllm --anyllm-provider openai`.
+- **Startup hangs ~10s then logs a tiktoken timeout:** it is trying to fetch the vocab. Pre-stage `TIKTOKEN_CACHE_DIR` (token counts fall back to estimation until then).
+- **First compressible request stalls or errors mentioning Hugging Face:** Kompress is enabled. Set `HEADROOM_DISABLE_KOMPRESS=1` (Track 1) or pre-stage the model (Track 2).
+- **`--openai-api-url` seems ignored:** it is honored by the `anyllm` backend. The `litellm-*` backends do not currently consume it — use `--backend anyllm` for a generic OpenAI-compatible gateway.

@@ -411,6 +411,7 @@ download entirely.
 | [Memory](https://headroom-docs.vercel.app/docs/memory)                        | [Cache optimization](https://headroom-docs.vercel.app/docs/cache-optimization)     |
 | [Failure learning](https://headroom-docs.vercel.app/docs/failure-learning)    | [Benchmarks](https://headroom-docs.vercel.app/docs/benchmarks)                    |
 | [Configuration](https://headroom-docs.vercel.app/docs/configuration)          | [Limitations](https://headroom-docs.vercel.app/docs/limitations)                  |
+| [Air-gapped deployment](https://headroom-docs.vercel.app/docs/airgap)         | [Proxy](https://headroom-docs.vercel.app/docs/proxy)                              |
 
 ## Compared to
 
