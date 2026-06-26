@@ -46,6 +46,12 @@ pip download "headroom-ai[proxy,code,anyllm]" \
 
 <Callout type="warn">
 If no prebuilt wheel exists for your platform, you must either ask for one to be published or build it offline: pre-install the Rust toolchain, point pip/cargo at your corporate CA bundle (`PIP_CERT`, `CARGO_HTTP_CAINFO`, `SSL_CERT_FILE`), and build with maturin. Requires Python 3.11+ (the `any-llm` backend's floor).
+
+Prebuilt wheels are published for Linux (x86_64, aarch64), Windows (x86_64), and macOS Apple Silicon. **Intel macOS (x86_64) has no prebuilt wheel** — it installs from the sdist and therefore needs the Rust toolchain.
+</Callout>
+
+<Callout type="info">
+**Windows.** The `win_amd64` wheel (Python 3.10–3.13) is prebuilt — **no Rust toolchain or build needed**. It loads ONNX Runtime *dynamically* from the `onnxruntime` Python package that `[proxy]` already installs, so there is no separate ONNX binary to stage and no runtime download. Run `pip download` on a connected Windows box with the same Python version as the air-gapped host.
 </Callout>
 
 ### 2. (Optional) Pre-stage the tiktoken vocabulary
